@@ -608,7 +608,8 @@ function vBill(v) {
 }
 
 /* ---------- assistente ---------- */
-const AI = {sample:undefined, chat:[], busy:false, ctl:null};
+const AI = {sample:undefined, api:false, chat:[], busy:false, ctl:null};
+const aiOn = () => !!(AI.sample || AI.api);
 const SUGG_OLD = ['Como foi meu faturamento nos últimos 30 dias?', 'Quais produtos estão com estoque crítico e quanto devo repor?', 'Quais pedidos estão parados aguardando pagamento?', 'Qual é o meu produto mais lucrativo?', 'Crie um pedido para Marina Alves: 2 Luminária Lua 3D no Pix'];
 const SUGG = ['Meu PLA está fazendo fios (stringing). Como resolvo?', 'Quais temperaturas e velocidades uso para PETG e TPU?', 'Calcule o preço de venda de uma peça de 85 g que leva 6h30 para imprimir', 'Qual é o meu produto mais lucrativo e o que devo repor?', 'Crie um pedido para Marina Alves: 2 Luminária Lua 3D no Pix'];
 function md(t) {
@@ -628,10 +629,10 @@ function msgHtml(m) {
   return `<div class="m a" data-id="${m.id}">${acts}${m.content ? md(m.content) : '<div class="think"><i></i><i></i><i></i></div>'}${m.err ? `<p class="down">${esc(m.err)}</p>` : ''}</div>`;
 }
 function vAI(v) {
-  const off = AI.sample === null;
+  const off = !aiOn() && AI.sample === null;
   v.innerHTML = `<div class="chat"><section class="card chat-main">
     <div class="msgs" id="msgs">${AI.chat.length ? AI.chat.map(msgHtml).join('') : `<div class="m a"><p><b>Olá! Eu sou a Prime IA, sua especialista em impressão 3D.</b></p><p>Respondo sobre materiais, temperaturas, fatiamento, calibração, falhas de impressão, suportes, resina e precificação. Também consulto seus pedidos, estoque e faturamento e executo tarefas na loja. Antes de alterar qualquer coisa, eu confirmo com você.</p></div>`}</div>
-    ${off ? '<div class="compose"><span class="muted">A IA não está disponível nesta visualização. Abra o app pelo link da sua conta para usá-la.</span></div>' : `<form class="compose" id="aiForm"><textarea id="aiIn" rows="1" placeholder="Pergunte algo ou peça uma tarefa…" aria-label="Mensagem para a Prime IA"></textarea>
+    ${off ? '<div class="compose"><span class="muted">A IA não está disponível aqui.</span></div>' : `<form class="compose" id="aiForm"><textarea id="aiIn" rows="1" placeholder="Pergunte algo ou peça uma tarefa…" aria-label="Mensagem para a Prime IA"></textarea>
     ${AI.busy ? `<button class="btn" type="button" data-act="ai-stop">${ic('stop')}Parar</button>` : `<button class="btn primary" type="submit" aria-label="Enviar">${ic('send')}Enviar</button>`}</form>`}
   </section>
   <aside class="chat-side grid" style="align-content:start">
@@ -703,20 +704,51 @@ function aiTools(m) {
 }
 function render_() { if (current !== 'assistente') { render(); } else { renderNavBadgeOnly(); } }
 function renderNavBadgeOnly() { updateNavBadge(); }
-const AI_ERR = {rate_limited:'Muitas solicitações. Aguarde um instante e tente de novo.', not_granted:'A permissão para usar a IA não foi concedida.', sampling_disabled:'A IA não está disponível para sua conta.', session_expired:'Sua sessão expirou. Entre novamente.', upstream_error:'A conexão falhou. Tente enviar de novo.', refused:'A IA não pôde responder a esse pedido.', prompt_too_large:'A conversa ficou longa demais. Inicie uma nova.'};
+const AI_ERR = {not_configured:'A IA ainda não foi configurada neste site. Adicione a chave ANTHROPIC_API_KEY na Vercel e faça um novo deploy.', need_code:'Este site pede um código de acesso para usar a IA. Informe o código e envie de novo.', rate_limited:'Muitas solicitações. Aguarde um instante e tente de novo.', not_granted:'A permissão para usar a IA não foi concedida.', sampling_disabled:'A IA não está disponível para sua conta.', session_expired:'Sua sessão expirou. Entre novamente.', upstream_error:'A conexão falhou. Tente enviar de novo.', refused:'A IA não pôde responder a esse pedido.', prompt_too_large:'A conversa ficou longa demais. Inicie uma nova.'};
+const codeKey = 'pm-code';
+async function remoteChat(system, turns, tools, am, signal) {
+  const msgs = turns.map(t => ({role:t.role, content:t.content}));
+  const defs = tools.map(t => ({name:t.name, description:t.description, input_schema:t.inputSchema || {type:'object', properties:{}}}));
+  let text = '';
+  for (let round = 0; round < 6; round++) {
+    let res;
+    try {
+      const h = {'content-type':'application/json'}; let c = ''; try { c = localStorage.getItem(codeKey) || ''; } catch {}
+      if (c) h['x-access-code'] = c;
+      res = await fetch('/api/chat', {method:'POST', headers:h, body:JSON.stringify({system, messages:msgs, tools:defs}), signal});
+    } catch (e) { throw {code:e && e.name === 'AbortError' ? 'cancelled' : 'upstream_error', text}; }
+    if (!res.ok) { const e = await res.json().catch(() => ({})); throw {code:res.status === 401 ? 'need_code' : res.status === 429 ? 'rate_limited' : res.status === 501 || res.status === 404 ? 'not_configured' : 'upstream_error', message:e.error || '', text}; }
+    const data = await res.json(), blocks = data.content || [];
+    const t = blocks.filter(b => b.type === 'text').map(b => b.text).join('');
+    if (t) { text += (text ? '\n\n' : '') + t; am.content = text; patchBubble(am); }
+    const uses = blocks.filter(b => b.type === 'tool_use');
+    if (data.stop_reason !== 'tool_use' || !uses.length) return {text, truncated:data.stop_reason === 'max_tokens'};
+    msgs.push({role:'assistant', content:blocks});
+    const results = [];
+    for (const u of uses) {
+      const tool = tools.find(x => x.name === u.name); let out, bad = false;
+      try { if (!tool) throw new Error('Ferramenta desconhecida.'); out = await tool.execute(u.input || {}, {signal}); } catch (e) { out = 'Erro: ' + e.message; bad = true; }
+      results.push({type:'tool_result', tool_use_id:u.id, content:typeof out === 'string' ? out : JSON.stringify(out), is_error:bad});
+    }
+    msgs.push({role:'user', content:results});
+  }
+  return {text:text || 'Não consegui concluir a tarefa.', truncated:true};
+}
 async function sendAI(text) {
-  text = String(text || '').trim(); if (!text || AI.busy || !AI.sample) return;
+  text = String(text || '').trim(); if (!text || AI.busy || !aiOn()) return;
   const um = {id:uid('c'), role:'user', content:text}, am = {id:uid('c'), role:'assistant', content:'', acts:[]};
   AI.chat.push(um, am); AI.busy = true; AI.ctl = new AbortController();
   if (current !== 'assistente') location.hash = '#assistente'; else vAI($('#view'));
   const turns = AI.chat.filter(m => m !== am && m.content).slice(-20).map(m => ({role:m.role, content:m.content}));
   try {
-    const res = await AI.sample([{role:'user', content:aiRules()}, ...turns], {cache:false, signal:AI.ctl.signal, modelTier:'default', tools:aiTools(am),
-      onText:({text:t}) => { am.content = t; patchBubble(am); }});
+    const res = AI.sample
+      ? await AI.sample([{role:'user', content:aiRules()}, ...turns], {cache:false, signal:AI.ctl.signal, modelTier:'default', tools:aiTools(am), onText:({text:t}) => { am.content = t; patchBubble(am); }})
+      : await remoteChat(aiRules(), turns, aiTools(am), am, AI.ctl.signal);
     am.content = res.text + (res.truncated ? '\n\n(resposta cortada)' : '');
   } catch (e) {
     if (e && e.code === 'cancelled') { am.content = e.text || am.content || 'Resposta interrompida.'; }
-    else { am.content = (e && e.text) || am.content; am.err = AI_ERR[e && e.code] || 'Não consegui responder agora.'; if (e && (e.code === 'not_granted' || e.code === 'sampling_disabled')) AI.sample = null; }
+    else { am.content = (e && e.text) || am.content; am.err = AI_ERR[e && e.code] || 'Não consegui responder agora.'; if (e && (e.code === 'not_granted' || e.code === 'sampling_disabled')) { AI.sample = null; AI.api = false; }
+      if (e && e.code === 'need_code') setTimeout(askCode, 50); }
   }
   AI.busy = false; AI.ctl = null;
   if (current === 'assistente') vAI($('#view'));
@@ -811,6 +843,9 @@ async function exportCsv() {
   $('#csvCopy').onclick = async () => { try { await navigator.clipboard.writeText(csv); toast('Copiado'); } catch { $('#csvOut').select(); toast('Selecione e copie o texto', true); } };
 }
 
+function askCode() {
+  modal(`<form class="md" id="codeForm" role="dialog" aria-modal="true" aria-label="Código de acesso"><div class="md-h"><h2>Código de acesso da IA</h2></div><div class="md-b"><p class="muted" style="margin-top:0">Este site protege o uso da IA com um código. Peça ao responsável pela loja.</p><div class="f"><label for="cd">Código</label><input id="cd" type="password" autocomplete="off" required></div></div><div class="md-f"><button type="button" class="btn" data-act="close">Cancelar</button><button class="btn primary" type="submit">Salvar</button></div></form>`);
+}
 /* ============ eventos ============ */
 const ACT = {
   close: closeModal,
@@ -822,7 +857,7 @@ const ACT = {
   'oi-add'() { const row = document.createElement('div'); row.innerHTML = window._oiRow(); $('#oi-rows').append(row.firstElementChild); calcSum(); },
   'oi-del'(el) { if ($$('#oi-rows .oi').length > 1) { el.closest('.oi').remove(); calcSum(); } },
   'ai-new'() { if (AI.busy) AI.ctl && AI.ctl.abort(); AI.chat = []; AI.busy = false; vAI($('#view')); },
-  'ai-ask'(el) { if (AI.sample === undefined || AI.sample === null) { location.hash = '#assistente'; if (AI.sample === null) toast('A IA não está disponível nesta visualização.', true); return; } sendAI(el.dataset.q); },
+  'ai-ask'(el) { if (!aiOn()) { location.hash = '#assistente'; if (AI.sample === null) toast('A IA não está disponível nesta visualização.', true); return; } sendAI(el.dataset.q); },
   'ai-stop'() { AI.ctl && AI.ctl.abort(); },
   wipe() { confirmBox('Zerar todos os dados?', 'Todos os pedidos, produtos e movimentações serão apagados. Essa ação não pode ser desfeita.', 'Apagar tudo', () => { S = {v:1, updated:0, products:[], orders:[], moves:[], nextNum:1001, demo:false}; save(); AI.chat = []; closeModal(); route(); toast('Dados zerados. Cadastre seu primeiro produto.'); }); },
   reseed() { S = seedData(); S.updated = Date.now(); save(); closeModal(); route(); toast('Dados de exemplo restaurados'); }
@@ -866,7 +901,8 @@ document.addEventListener('submit', e => {
       const p = prod(f.dataset.id), q = Math.floor(Number(f.qty.value)), t = f.type.value;
       const d = t === 'entrada' ? q : t === 'saida' ? -q : q - p.stock;
       adjustStock(p.id, d, t, f.note.value); closeModal(); toast('Estoque de ' + p.name + ': ' + p.stock + ' un.'); afterChange();
-    } else if (f.id === 'aiForm') { const ta = $('#aiIn'), v = ta.value; ta.value = ''; sendAI(v); }
+    } else if (f.id === 'codeForm') { try { localStorage.setItem(codeKey, $('#cd').value.trim()); } catch {} closeModal(); toast('Código salvo. Envie a mensagem de novo.'); }
+    else if (f.id === 'aiForm') { const ta = $('#aiIn'), v = ta.value; ta.value = ''; sendAI(v); }
   } catch (er) { const box = f.id === 'orderForm' ? '#oErr' : f.id === 'prodForm' ? '#pErr' : '#aErr'; const b = $(box); if (b) b.textContent = er.message; else toast(er.message, true); }
 });
 window.addEventListener('hashchange', route);
@@ -877,7 +913,7 @@ window.addEventListener('hashchange', route);
   S = loadLocal() || seedData();
   if (!S.products || !S.orders) S = seedData();
   route();
-  cap('sample').then(s => { AI.sample = s || null; if (current === 'assistente' && !AI.busy) vAI($('#view')); });
+  cap('sample').then(s => { AI.sample = s || null; AI.api = !s && /^https?:$/.test(location.protocol) && !window.claude; if (current === 'assistente' && !AI.busy) vAI($('#view')); });
 })();
 </script>
 </body>
